@@ -1,6 +1,7 @@
-"""hermes-oom-breaker — v0.2.2: load-gated KV fit-gate (hold only when a
-request is in flight) + reactive compaction breaker, preventing vLLM KV-cache
-OOM crashes (5xx) under concurrent long-context hermes sessions.
+"""hermes-oom-breaker — v0.2.3: load-gated KV fit-gate (hold only when a
+request is in flight) + reactive compaction breaker + metrics-probe auth
+(key-file Bearer) and the seppia /v1/stats gauge style, preventing vLLM
+KV-cache OOM crashes (5xx) under concurrent long-context hermes sessions.
 
 The plugin entry point is ``register(ctx)``: it assembles one
 ``GateController`` per gateway process (module singleton, idempotent) and

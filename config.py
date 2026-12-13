@@ -20,6 +20,15 @@ class Target:
     base_urls: List[str]
     metrics_url: str = ""
     model: str = ""
+    # Metrics fetch auth (2026-12-13): when set, the fetcher reads this key
+    # file and presents ``Authorization: Bearer <key>`` (stripped) for the
+    # target's metrics_url; unset -> the plugin-wide default key file (see
+    # adapter.DEFAULT_METRICS_KEY_FILE). Missing/unreadable/empty -> no header.
+    metrics_key_file: str = ""
+    # Gauge dialect for the target's metrics_url: "prometheus" (default;
+    # parses vllm:gpu_cache_usage_perc) or "seppia" (JSON body from seppia's
+    # /v1/stats; gauge = kv.used_tokens / kv.max_tokens).
+    metrics_style: str = "prometheus"
 
 
 @dataclass
@@ -76,6 +85,10 @@ def _coerce(value: Any, type_: type) -> Any:
     return value
 
 
+# Gauge dialects the probe understands (Target.metrics_style).
+_KNOWN_METRICS_STYLES = ("prometheus", "seppia")
+
+
 def _parse_targets(raw: Any, warnings: List[str]) -> Dict[str, Target]:
     targets: Dict[str, Target] = {}
     if raw is None:
@@ -103,7 +116,19 @@ def _parse_targets(raw: Any, warnings: List[str]) -> Dict[str, Target]:
             model = spec.get("model", "") or ""
             if not isinstance(model, str):
                 raise ValueError("model must be str")
-            targets[str(name)] = Target(str(name), maxlen, budget, list(urls), metrics, model)
+            key_file = spec.get("metrics_key_file", "") or ""
+            if not isinstance(key_file, str):
+                raise ValueError("metrics_key_file must be str")
+            style = spec.get("metrics_style", "prometheus") or "prometheus"
+            if not isinstance(style, str) or style not in _KNOWN_METRICS_STYLES:
+                # A bad dialect must not kill the target: warn and keep the
+                # default (same spirit as the knob fallbacks above).
+                warnings.append(
+                    f"targets[{name}]: metrics_style must be one of "
+                    f"{', '.join(sorted(_KNOWN_METRICS_STYLES))}; using 'prometheus'")
+                style = "prometheus"
+            targets[str(name)] = Target(str(name), maxlen, budget, list(urls),
+                                        metrics, model, key_file, style)
         except (KeyError, TypeError, ValueError) as exc:
             warnings.append(f"targets[{name}]: {exc}; skipped")
     return targets

@@ -10,6 +10,7 @@ and only when the probe is authoritative.
 """
 from __future__ import annotations
 
+import json
 import threading
 from typing import Callable, Dict, List, Optional
 
@@ -46,6 +47,34 @@ def parse_gauge(body: str, name: str) -> Optional[float]:
     return None
 
 
+def parse_seppia_stats(body: str) -> Optional[float]:
+    """KV-usage fraction (0..1) from seppia's ``/v1/stats`` JSON body, or None.
+
+    seppia (the default brain since 2026-12-12) has no Prometheus endpoint;
+    its /v1/stats carries ``kv.used_tokens`` / ``kv.max_tokens`` — the same
+    0..1 gauge semantics as ``vllm:gpu_cache_usage_perc``. Any malformed
+    shape (missing keys, non-numeric, bools, zero/negative max) -> None.
+    """
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    kv = obj.get("kv")
+    if not isinstance(kv, dict):
+        return None
+    used = kv.get("used_tokens")
+    mx = kv.get("max_tokens")
+    if isinstance(used, bool) or isinstance(mx, bool):
+        return None
+    if not isinstance(used, (int, float)) or not isinstance(mx, (int, float)):
+        return None
+    if mx <= 0:
+        return None
+    return min(1.0, max(0.0, float(used) / float(mx)))
+
+
 class _TargetState:
     """Per-URL liveness + usage snapshot (only touched under the probe lock)."""
 
@@ -76,6 +105,7 @@ class MetricsProbe:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._urls: List[str] = []
+        self._styles: Dict[str, str] = {}
         self._state: Dict[str, _TargetState] = {}
 
     # -- state -------------------------------------------------------------
@@ -113,11 +143,15 @@ class MetricsProbe:
                 return
             seen = set()
             urls = []
+            styles: Dict[str, str] = {}
             for t in targets.values():
                 if t.metrics_url and t.metrics_url not in seen:
                     seen.add(t.metrics_url)
                     urls.append(t.metrics_url)
+                    styles[t.metrics_url] = (getattr(t, "metrics_style", "")
+                                             or "prometheus")
             self._urls = urls
+            self._styles = styles
             self._state = {}
             self._stop.clear()
             self._thread = threading.Thread(
@@ -138,6 +172,7 @@ class MetricsProbe:
         while not self._stop.is_set():
             with self._lock:
                 urls = list(self._urls)
+                styles = dict(self._styles)
             for url in urls:
                 if self._stop.is_set():
                     break
@@ -145,5 +180,9 @@ class MetricsProbe:
                     body = self._fetch(url)  # never under the lock: may block
                 except Exception:
                     continue  # failed fetch = non-success, never "down" alone
-                self.tick(url, parse_gauge(body, _CACHE_USAGE_GAUGE))
+                if styles.get(url, "prometheus") == "seppia":
+                    value = parse_seppia_stats(body)
+                else:
+                    value = parse_gauge(body, _CACHE_USAGE_GAUGE)
+                self.tick(url, value)
             self._stop.wait(self._poll_interval)

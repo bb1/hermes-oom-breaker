@@ -15,8 +15,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from .breaker import Breaker
 from .config import Config, Target
@@ -31,14 +32,58 @@ if TYPE_CHECKING:
 logger = logging.getLogger("oom_breaker")
 
 
-def _default_fetch(url: str) -> str:
-    """Default MetricsProbe fetcher: stdlib urllib, bounded by a 5 s timeout.
+# Plugin-wide default key file for metrics auth (2026-12-13; keep it 600):
+# key-gated engines (vLLM binds --api-key, so its /metrics answers 401 to a
+# bare GET) need ``Authorization: Bearer <key>`` on the probe's fetches.
+DEFAULT_METRICS_KEY_FILE = (Path.home() / ".config" / "hermes-oom-breaker"
+                            / "vllm-metrics.key")
 
-    The probe's poll thread tolerates fetch exceptions (non-success, never
-    "down"); Task 8's wiring starts the thread — never from a constructor.
+
+def _read_metrics_key(key_file) -> str:
+    """Best-effort key-file read: missing/unreadable/empty -> "" (no header).
+
+    Read fresh on every fetch so a rotated key takes effect without a
+    gateway restart.
     """
-    with urlopen(url, timeout=5.0) as resp:
-        return resp.read().decode("utf-8", "replace")
+    try:
+        return Path(key_file).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def make_metrics_fetcher(targets: Dict[str, Target],
+                         default_key_file: Optional[Path] = None,
+                         timeout: float = 5.0) -> Callable[[str], str]:
+    """Build the MetricsProbe fetcher: stdlib urllib, bounded by *timeout*.
+
+    Auth (2026-12-13): for each target metrics_url the fetch attaches
+    ``Authorization: Bearer <key>`` when a key file is readable — the
+    target's own ``metrics_key_file`` when set, else *default_key_file*
+    (DEFAULT_METRICS_KEY_FILE when not passed). No readable key -> the
+    historical unauthenticated behavior exactly; URLs belonging to no
+    target stay bare. The probe's poll thread tolerates fetch exceptions
+    (non-success, never "down"); Task 8's wiring starts the thread — never
+    from a constructor.
+    """
+    default_kf = (default_key_file if default_key_file is not None
+                  else DEFAULT_METRICS_KEY_FILE)
+    url_keys: Dict[str, Path] = {}
+    for t in targets.values():
+        if t.metrics_url:
+            url_keys[t.metrics_url] = (Path(t.metrics_key_file)
+                                       if t.metrics_key_file else default_kf)
+
+    def fetch(url: str) -> str:
+        headers = {}
+        if url in url_keys:
+            key = _read_metrics_key(url_keys[url])
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+        req = Request(url, headers=headers)
+        with urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "replace")
+
+    return fetch
 
 
 # -- llm_request middleware (User-Agent attribution) -------------------------
@@ -142,7 +187,8 @@ class GateController:
         self.learner = Learner(now, store, race_reserve=cfg.race_reserve,
                                escalate_window=cfg.escalate_window)
         self.breaker = Breaker(cfg, store, self.learner, now)
-        self.probe = MetricsProbe(_default_fetch, now, cfg.probe_authoritative)
+        self.probe = MetricsProbe(make_metrics_fetcher(cfg.targets),
+                                  now, cfg.probe_authoritative)
         self.estimator: Callable[[dict], int] = estimate_tokens
         self.profile_fn: Callable[[], Optional[str]] = _default_profile_fn
         self.cron_fn: Callable[[], Optional[str]] = _default_cron_fn
